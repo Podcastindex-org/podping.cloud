@@ -2,21 +2,26 @@
 #
 # Manage podping.cloud publisher tokens across all production servers.
 #
-#   podping-token add [name]          Generate a token and add the publisher to every server
+#   podping-token add [--email] [name] Generate a token and add the publisher to every server
+#                                     (--email also prints a reply email with the token filled in)
 #   podping-token retry <name> <tok>  Push an existing token to servers that are missing it
 #   podping-token list                Show publishers per server and flag any drift between them
 #   podping-token rotate <name> [tok] Replace a publisher's token on every server (old one stops working)
 #   podping-token revoke <name>       Remove a publisher from every server
+#   podping-token email <name>        Print the reply email for an existing publisher (token read from the servers)
 #
 # Servers are read from tools/servers.txt (one ssh target like user@host per line, # comments ok).
 # Override with PODPING_SERVERS_FILE.  The host's sqlite3 is used when installed; otherwise the one
 # inside the running podping-cloud compose container (which needs docker access for the ssh user).
+# The email text comes from tools/podping-token-email.md ({{PUBLISHER_NAME}} and {{TOKEN}} are filled in);
+# override with PODPING_EMAIL_TEMPLATE.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVERS_FILE="${PODPING_SERVERS_FILE:-$SCRIPT_DIR/servers.txt}"
 SSH="${PODPING_SSH:-ssh}"
+EMAIL_TEMPLATE="${PODPING_EMAIL_TEMPLATE:-$SCRIPT_DIR/podping-token-email.md}"
 TOKEN_LEN=44
 
 # Runs on each server and feeds stdin to sqlite3 on /data/auth.db.  Uses the host's sqlite3 when it's
@@ -25,7 +30,7 @@ REMOTE_CMD='if command -v sqlite3 >/dev/null 2>&1; then exec sqlite3 -bail -batc
 
 die() { echo "error: $*" >&2; exit 1; }
 
-usage() { sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 load_servers() {
     [[ -f "$SERVERS_FILE" ]] || die "no server list at $SERVERS_FILE (copy servers.example.txt and edit it)"
@@ -99,8 +104,26 @@ push_to_all() {
     (( ${#failed[@]} == 0 && ${#conflicts[@]} == 0 ))
 }
 
+# Prints the reply email for a new publisher from EMAIL_TEMPLATE, filling in {{PUBLISHER_NAME}} and
+# {{TOKEN}}.  The replacements are quoted so characters like & in a name are inserted literally.
+print_email() {
+    local name="$1" token="$2" tpl
+    [[ -r "$EMAIL_TEMPLATE" ]] || die "can't read the email template at $EMAIL_TEMPLATE"
+    tpl="$(cat "$EMAIL_TEMPLATE")"
+    tpl="${tpl//"{{PUBLISHER_NAME}}"/"$name"}"
+    tpl="${tpl//"{{TOKEN}}"/"$token"}"
+    printf '%s\n' "$tpl"
+}
+
 cmd_add() {
-    local name="${1:-}"
+    local name="" email=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --email) email=1 ;;
+            -*)      die "unknown option for add: $arg" ;;
+            *)       [[ -z "$name" ]] || usage 1; name="$arg" ;;
+        esac
+    done
     [[ -n "$name" ]] || read -r -p "Publisher name: " name
     name="$(trim "$name")"
     validate_name "$name"
@@ -131,6 +154,13 @@ cmd_add() {
     echo
     echo "Publisher: $name"
     echo "Token:     $token"
+    if (( email )); then
+        echo
+        (( rc == 0 )) || echo "WARNING: the token isn't on every server yet; finish the retry above before sending this."
+        echo "----------------------------- reply email -----------------------------"
+        print_email "$name" "$token"
+        echo "-----------------------------------------------------------------------"
+    fi
     return $rc
 }
 
@@ -285,12 +315,50 @@ cmd_revoke() {
     fi
 }
 
+# email <name>: look up an existing publisher's token on every server and print the reply email.
+# Refuses if the servers disagree, so the email never carries a token some servers don't accept.
+cmd_email() {
+    (( $# == 1 )) || usage 1
+    local name qn host out tokens=() failed=() missing=()
+    name="$(trim "$1")"
+    validate_name "$name"
+    load_servers
+    qn="$(sql_quote "$name")"
+
+    echo "Looking up '$name' on ${#SERVERS[@]} server(s)..." >&2
+    for host in "${SERVERS[@]}"; do
+        if ! out="$(remote_sql "$host" "SELECT authval FROM publishers WHERE name = $qn;" 2>&1)"; then
+            echo "  ✗ $host: ${out:-unreachable}" >&2; failed+=("$host"); continue
+        fi
+        out="$(sed '/^$/d' <<< "$out")"
+        if [[ -z "$out" ]]; then
+            echo "  ✗ $host: not found" >&2; missing+=("$host")
+        elif (( $(wc -l <<< "$out") > 1 )); then
+            die "'$name' has more than one token on $host; use revoke, then add"
+        else
+            echo "  ✓ $host" >&2; tokens+=("$out")
+        fi
+    done
+    (( ${#tokens[@]} > 0 )) || die "no publisher named exactly '$name' found (names are case-sensitive here; check 'list')"
+    [[ "$(printf '%s\n' "${tokens[@]}" | sort -u | wc -l)" -eq 1 ]] \
+        || die "servers have different tokens for '$name'; fix that with rotate first (check 'list')"
+    (( ${#missing[@]} == 0 )) \
+        || die "'$name' is missing on: ${missing[*]} — run: $0 retry $(printf '%q' "$name") ${tokens[0]}, then try again"
+    if (( ${#failed[@]} > 0 )); then
+        echo >&2
+        echo "WARNING: couldn't check ${failed[*]}; make sure the token is there before sending this." >&2
+    fi
+    echo >&2
+    print_email "$name" "${tokens[0]}"
+}
+
 case "${1:-}" in
     add)    shift; cmd_add "$@" ;;
     retry)  shift; cmd_retry "$@" ;;
     list)   shift; cmd_list "$@" ;;
     rotate) shift; cmd_rotate "$@" ;;
     revoke) shift; cmd_revoke "$@" ;;
+    email)  shift; cmd_email "$@" ;;
     -h|--help|help|"") usage 0 ;;
     *) usage 1 ;;
 esac
